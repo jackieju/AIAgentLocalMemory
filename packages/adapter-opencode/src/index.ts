@@ -7,6 +7,7 @@ import { tool } from "@opencode-ai/plugin";
 import { NeuralMemoryEngine, OpenAICompatibleLLM, OpenAICompatibleEmbedding, OllamaLLM, OllamaEmbedding, FallbackEmbedding, EmbeddingLinker, OperationLog, LoggedStorageProvider, Historian, LightweightLinker, runCompartmentTransform, setActiveTokenizerModel, resolveContextWindow, countClaudeTokens, resolveToolTier, buildToolStub, toEpochMs, makeMsgTokensMemo } from "@ai-agent-local-memory/core";
 import type { NodeType, RecallResult, MemoryNode, LLMProvider, EmbeddingProvider } from "@ai-agent-local-memory/core";
 import { SqliteStorageProvider, CompartmentStore } from "@ai-agent-local-memory/storage-sqlite";
+import { classifyPreviousOverflow, normalizeOutcomeRow, PREVIOUS_OVERFLOW_SQL, type RawOutcomeRow, type PreviousOverflow } from "./overflow-classifier";
 
 interface PluginConfig {
   injectSystemPrompt?: boolean;
@@ -403,35 +404,14 @@ const AIAgentLocalMemoryPlugin: Plugin = async ({ directory, client }) => {
     } catch { return undefined; }
   }
 
-  function getPreviousOverflow(sid: string): { overflowed: boolean; tokensUsed?: number; tokensLimit?: number; observedOnTurnId?: string } | undefined {
-    // The breaker's fact signal only works when OpenCode leaves overflow in the session.
-    // With compaction.auto !== false OpenCode swallows 413 into its own compaction and no
-    // error message appears — reporting overflowed:false here would be a FALSE reset, so we
-    // return undefined (core falls back to its heuristic). We only speak when auto === false.
-    const compactionAuto = (globalThis as any).__neuralCompactionAuto;
-    if (compactionAuto !== false) return undefined;
+  function getPreviousOverflow(sid: string): PreviousOverflow {
+    // A persisted overflow error is authoritative regardless of compaction.auto, and the
+    // classifier returns undefined for anything it cannot vouch for — so no compaction gate is
+    // needed. The query selects the latest OBSERVABLE outcome, skipping the in-flight placeholder.
     if (!openCodeDb) return undefined;
     try {
-      const row = openCodeDb.prepare(
-        `SELECT id, json_extract(data, '$.error.name') AS ename, json_extract(data, '$.error.data.responseBody') AS body
-         FROM opencode.message
-         WHERE session_id = ? AND json_extract(data, '$.role') = 'assistant'
-         ORDER BY time_created DESC LIMIT 1`,
-      ).get(sid) as { id: string; ename: string | null; body: string | null } | undefined;
-      if (!row) return undefined;
-      // ContextOverflowError is OpenCode's normalized name for 413 / prompt-too-long /
-      // context_length_exceeded across every provider — the ONLY host-specific token here.
-      if (row.ename === "ContextOverflowError") {
-        let tokensUsed: number | undefined, tokensLimit: number | undefined;
-        if (row.body) {
-          const mu = row.body.match(/(\d[\d,]{3,})\s*tokens/i);
-          const ml = row.body.match(/>\s*(\d[\d,]{3,})/);
-          if (mu) tokensUsed = parseInt(mu[1].replace(/,/g, ""), 10);
-          if (ml) tokensLimit = parseInt(ml[1].replace(/,/g, ""), 10);
-        }
-        return { overflowed: true, tokensUsed, tokensLimit, observedOnTurnId: row.id };
-      }
-      return { overflowed: false };   // authoritative success → core resets the breaker
+      const row = openCodeDb.prepare(PREVIOUS_OVERFLOW_SQL).get(sid) as RawOutcomeRow | undefined;
+      return classifyPreviousOverflow(normalizeOutcomeRow(row));
     } catch { return undefined; }
   }
 
@@ -1711,9 +1691,6 @@ Your response MUST be structured EXACTLY as follows, with these exact section he
         };
         config.agent = agentCfg;
       }
-      // Expose compaction.auto so the 413-breaker's getPreviousOverflow knows whether
-      // OpenCode leaves overflow in the session (auto===false) or swallows it (auto!==false).
-      (globalThis as any).__neuralCompactionAuto = config.compaction?.auto;
     },
 
     "chat.message": async (input: any, output: any) => {
