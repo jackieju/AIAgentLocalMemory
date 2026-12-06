@@ -8,6 +8,7 @@ import { NeuralMemoryEngine, OpenAICompatibleLLM, OpenAICompatibleEmbedding, Oll
 import type { NodeType, RecallResult, MemoryNode, LLMProvider, EmbeddingProvider } from "@ai-agent-local-memory/core";
 import { SqliteStorageProvider, CompartmentStore } from "@ai-agent-local-memory/storage-sqlite";
 import { classifyPreviousOverflow, normalizeOutcomeRow, PREVIOUS_OVERFLOW_SQL, type RawOutcomeRow, type PreviousOverflow } from "./overflow-classifier";
+import { createModelAwareTransform } from "./model-aware-transform";
 
 interface PluginConfig {
   injectSystemPrompt?: boolean;
@@ -1645,6 +1646,7 @@ Your response MUST be structured EXACTLY as follows, with these exact section he
       get lastCompressTime() { return lastCompressTime; }, set lastCompressTime(v) { lastCompressTime = v; },
     },
   };
+  const transformMessages = createModelAwareTransform(__transformDeps, runCompartmentTransform);
 
   // Extracted verbatim from the messages.transform hook (Phase-1 lift, behavior-zero-change).
   // Closure-scoped so it captures every dependency (getContextUsage, compartmentStore,
@@ -2783,7 +2785,7 @@ List the angles in 1-2 sentences each. Be concise.`;
 
     "experimental.chat.messages.transform": magicContextPresent
       ? undefined
-      : (input: any, output: any) => runCompartmentTransform(input, output, __transformDeps),
+      : transformMessages,
 
     "experimental.chat.system.transform": async (_input, output) => {
       try {
