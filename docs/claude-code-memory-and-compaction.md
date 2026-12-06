@@ -107,7 +107,7 @@ Claude Code 故意**不使用 RAG / embedding / 向量库**，改用 grep。这�
 
 ## 5. 尚未做 / 有架构约束
 
-- **L4 的 413 精确版 —— 已纯插件实现（无需 fork）。** 原先以为"看到真实 413 必须 fork opencode 加 `chat.request.transform` hook"，实际证伪：adapter 的 `getPreviousOverflow` 直接从 `opencode.db` 读上一条 assistant 消息的 `error.name === "ContextOverflowError"`（OpenCode 对 413 的归一化名）就能拿到真实溢出事实信号，并解析其 `tokensUsed`/`tokensLimit`，不用 fork。前提：`opencode.jsonc` 设 `compaction.auto: false`（否则 OpenCode 自己吞掉溢出）。详见 `CONTEXT-COMPRESSION-PIPELINE.md` 的「413 context-overflow circuit breaker」节。
+- **L4 的 413 精确版 —— 已纯插件实现（无需 fork）。** 原先以为"看到真实 413 必须 fork opencode 加 `chat.request.transform` hook"，实际证伪：adapter 的 `getPreviousOverflow`（`overflow-classifier.ts`）从 `opencode.db` 读最新一条可观测的 assistant 消息就能拿到真实溢出事实信号，不用 fork。关键修正：实测溢出大多落成 `error.name === "APIError"`（"Input is too long." / "prompt is too long: N tokens > M"），而非更罕见的 `ContextOverflowError`；早期只匹配后者会把这类溢出误报成功、假复位断路器。分类器现在匹配 `ContextOverflowError` 或任意 provider/proxy 溢出签名，并从成对 `N tokens > M` 解析 `tokensUsed`/`tokensLimit`。因为已持久化的溢出就是事实，该信号**不再以 `compaction.auto: false` 为前提**；非溢出 error 与 in-flight 一律返回 `undefined`，只有干净完成才返回 `false`。详见 `CONTEXT-COMPRESSION-PIPELINE.md` 的「413 context-overflow circuit breaker」节。
 - **L2 精确版**（在请求组装后、看到 system prompt + tools 实际 token 再裁）仍需 fork opencode 加 `chat.request.transform` hook，因为 `messages.transform` 跑在请求组装**之前**。fork PR **#35613**（`jackieju/opencode`，branch `replay-shortcircuit`）被 bot 自动关闭未合并，故 L2 当前仍是**纯插件近似版**（预留 headroom）。
 - **413 断路器刻意不注入"历史已压缩"提示。** 断路器开路时只收缩 tail 预算，不往消息注入提示。这是设计决策不是缺口：(1) 断路器目的是**止损**——打破"超长 prompt→413→重发→再 413"的烧 token 循环，纯靠预算收缩达成，注入提示对此无贡献；(2) 注入提示唯一想解决的"模型幻觉补全被删历史"已被证伪——ollama #14259 对照实验加了明确"别猜"标记，模型仍 3/3 编造；(3) 还引入副作用（role:user 提示被当指令误执行、道歉循环、过度 recall）。若将来要解决重度压缩失忆，更好的杠杆是把 compartment 摘要做成高保真（保留 exact 路径/符号/"方案C"），而非运行时提示。
 - **复位 hysteresis 冷却一轮**（Oracle 标 optional）：当前为硬复位，未做。
@@ -128,7 +128,7 @@ Claude Code 故意**不使用 RAG / embedding / 向量库**，改用 grep。这�
 | L2 | `systemToolsReservePct ?? 0.18` | ✅ 3 |
 | L4 | `breakerFactor = Math.max(0.25, Math.pow(0.5, …))` | ✅ 2 |
 | L4 | `historianFailureCount` | ✅ 7 |
-| L4 (413) | `getPreviousOverflow` / `state.overflow` / `ContextOverflowError` | ✅ core 契约+adapter 事实信号+scenario 8 测试 |
+| L4 (413) | `getPreviousOverflow` / `state.overflow` / `classifyPreviousOverflow`（匹配 `APIError`/`ContextOverflowError` + 溢出签名） | ✅ core 契约+adapter 事实信号+scenario 8 测试 |
 | 崩溃修复 | `originalMessagesSnapshot` / `RENDERED_SENTINEL` | ✅ 2 / 3 |
 
 部署 bundle 报告 `SERVER_BUILD = "250"`（对应 commit `ed9ea5e` 及之后的本地重建）。

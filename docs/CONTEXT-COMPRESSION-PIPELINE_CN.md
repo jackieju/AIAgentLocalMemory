@@ -231,7 +231,14 @@ messages.transform(output)
 - 有 token 数：`min(0.5^streak, (tokensLimit / tokensUsed) × 0.85)` —— 取「几何减半」与「按真实溢出比例收缩、留 15% 安全余量」两者的较小值。
 - 无 token 数：`0.5^min(streak, 3)` —— 纯几何减半。
 
-**OpenCode adapter 事实信号**（`adapter-opencode`）：`getPreviousOverflow` 读 `opencode.db` 里最新一条 assistant 消息，匹配 `error.name === "ContextOverflowError"`（OpenCode 跨所有 provider 对 413 的归一化名 —— 这是整个熔断器里**唯一**的宿主专属字符串），从 `responseBody` 正则解析 `tokensUsed`/`tokensLimit`。**只要 `compaction.auto !== false` 它就返回 `undefined`**，因为那时 OpenCode 把溢出吞进自己的 compaction、不留 error message —— 在那种情况下返回 `false` 会造成假复位、使熔断器失效。所以事实信号只在 `opencode.jsonc` 设 `compaction.auto: false` 时才权威。
+**OpenCode adapter 事实信号**（`adapter-opencode`，`overflow-classifier.ts`）：`getPreviousOverflow` 读 `opencode.db` 里**最新一条可观测的** assistant 消息 —— 即最新一条带了 `error` 或记录了 `time.completed` 的 assistant 行，跳过 OpenCode 为正在运行的回合写入的 in-flight 占位（既无 error 也无 completion），且不会越过一条真实的在先 error 去回溯。然后按固定优先级分类这一行：
+
+1. **明确溢出 → `{ overflowed: true }`。** 实际上溢出大多表现为 `error.name === "APIError"`，文本形如 "Input is too long." 或 "prompt is too long: N tokens > M"，**而非**更罕见的 `ContextOverflowError`；只匹配后者正是之前的 bug —— 它把这些溢出误报成功、假复位了断路器。现在分类器匹配 `ContextOverflowError` 或任意 provider/proxy 的溢出签名（`input is too long`、`prompt is too long`、`context_length_exceeded`、`maximum context length`、HTTP-413 各种措辞……）出现在拼接后的错误文本任意位置，并在存在成对的 `N tokens > M` 数字时用有界正则解析出 `tokensUsed`/`tokensLimit`。已持久化的溢出就是事实，所以**无论 `compaction.auto` 取值如何都权威** —— 不再以 `compaction.auto: false` 为前提。
+2. **任何其他 error → `undefined`**（网络、中止、花费上限、`UnknownError`……）。宿主无法担保该轮成功，故绝不复位断路器。
+3. **in-flight → `undefined`**（有行但尚无终态 `finish` + `time.completed`）。
+4. **干净完成 → `{ overflowed: false }`** —— 无 error、有终态 `finish`、有完成时间戳。这是**唯一**会发出复位的状态。
+
+SQL 对每个 error 字段截断到 16384 字符、token 解析也是有界的，所以畸形的上游响应体不会触发正则的二次回溯。该查询与内存回归测试逐字共享，保证线上路径不会漂移。
 
 **刻意不做 —— 断路器只收缩预算，从不注入提示。** 断路器开路时 core 只收缩 tail 预算；`circuitOpen` 从不被读来**往 `messages[]` 注入一条「历史已压缩」提示**。这是一个设计决策，不是缺口：
 
