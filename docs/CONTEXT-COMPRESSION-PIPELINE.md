@@ -109,15 +109,19 @@ messages.transform(output)
    ├─ Extract the real OpenCode session ID (ses_xxx) from output.messages
    │     Must NOT use the directory hash — that would cross compartments/usage into another session.
    │
-   ├─ lastModelKey = the model used by the last assistant message
-   │     Used to resolve the context window by model (Opus=200K, GPT-5.x=400K, Kimi=256K...)
+   ├─ requestModelKey = the latest user message's info.model
+   │     Skip synthetic continuation messages without a model; fall back to the last assistant model if absent.
    │
-   ├─ contextLimit = pluginConfig.contextWindowTokens ?? resolveContextWindow(lastModelKey)
+   ├─ contextLimit = pluginConfig.contextWindowTokens ?? resolveContextWindow(requestModelKey ?? lastModelKey)
    │
    └─ realUsage = getContextUsage(openCodeSessionId)
-      usagePct = real token-usage percentage from the most recent settled assistant message
-      (queries cache.read + cache.write + input + output from opencode.db)
+       usagePct = previous input tokens / current contextLimit × 100
+       (queries cache.read + cache.write + input from opencode.db; not output tokens)
 ```
+
+Since Build #313, the OpenCode adapter's `model-aware-transform.ts` wraps the frozen core's model-dependent callbacks. The current user-selected model controls window resolution, tokenizer selection and the usage denominator from the first resumed turn. Historical provider/model metadata is not rewritten. Token memo entries are cleared before lookup when the tokenizer model changes, including interleaved invocations. Without current user model metadata, the legacy historical-model fallback remains.
+
+The window values remain the plugin's heuristic rules (for example Claude 200K and GPT-5/6 400K), or the explicit `contextWindowTokens` override, not a live provider limit lookup. This fixes stale model selection; it does not establish a hard cap on the final request including system prompts and tools.
 
 ---
 

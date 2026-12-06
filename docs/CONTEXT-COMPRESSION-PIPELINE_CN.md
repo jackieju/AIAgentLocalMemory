@@ -106,15 +106,19 @@ messages.transform(output)
    ├─ 从 output.messages 里提取真实 OpenCode session ID（ses_xxx）
    │     不能用目录 hash —— 那样查 compartments/usage 会串到别的 session。
    │
-   ├─ lastModelKey = 最后一条 assistant 消息用的模型
-   │     用于按模型解析上下文窗口（Opus=200K, GPT-5.x=400K, Kimi=256K...）
+   ├─ requestModelKey = 最近一条携带 info.model 的 user 消息所选模型
+   │     跳过没有模型的合成续跑消息；缺失时才回退到最后一条 assistant 模型。
    │
-   ├─ contextLimit = pluginConfig.contextWindowTokens ?? resolveContextWindow(lastModelKey)
+   ├─ contextLimit = pluginConfig.contextWindowTokens ?? resolveContextWindow(requestModelKey ?? lastModelKey)
    │
    └─ realUsage = getContextUsage(openCodeSessionId)
-      usagePct = 最近一条已结算 assistant 消息的真实 token 占用百分比
-      （查 opencode.db 的 cache.read + cache.write + input + output）
+       usagePct = 上一轮输入 token / 当前 contextLimit × 100
+       （查 opencode.db 的 cache.read + cache.write + input，不包括 output）
 ```
+
+从 Build #313 起，OpenCode 适配层的 `model-aware-transform.ts` 包装冻结核心的模型相关回调，从恢复后的第一轮就用当前用户所选模型计算窗口、选择 tokenizer、计算用量分母。历史 provider/model 元数据不改写。切换 tokenizer 模型时，在查询 token memo 前清空缓存，也覆盖异步交错调用；缺少当前用户模型时仍保留原有历史模型回退。
+
+窗口数值仍来自插件的启发式规则（例如 Claude 200K、GPT-5/6 400K），或显式 `contextWindowTokens` 配置，并非实时查询 provider 上限。本修复纠正的是模型选择滞后，不代表已经对包含系统提示和工具定义的最终完整请求建立硬上限。
 
 ---
 
